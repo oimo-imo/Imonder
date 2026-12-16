@@ -83,6 +83,27 @@ class SceneObject {
   final int group;
 }
 typedef _Render = int Function(Pointer<Void>, int, int, double, Pointer<Uint8>);
+typedef _Register = int Function(Pointer<Uint8>, int, Pointer<Uint8>, int);
+typedef _AddCharacter = int Function(Pointer<Void>, Pointer<Uint8>, int);
+
+/// Makes a character (`.glb` bytes) available to every core under [id]. Works that use it
+/// can only be opened once it is registered.
+bool registerCharacter(String id, Uint8List data, [DynamicLibrary? lib]) {
+  final l = lib ?? _open();
+  final f = l.lookupFunction<Int32 Function(Pointer<Uint8>, Uint32, Pointer<Uint8>, Uint32), _Register>(
+      'imonder_register_character');
+  final idBytes = utf8.encode(id);
+  final pid = malloc<Uint8>(idBytes.length + 1);
+  final pdata = malloc<Uint8>(data.isEmpty ? 1 : data.length);
+  try {
+    pid.asTypedList(idBytes.length).setAll(0, idBytes);
+    pdata.asTypedList(data.length).setAll(0, data);
+    return f(pid, idBytes.length, pdata, data.length) == 1;
+  } finally {
+    malloc.free(pid);
+    malloc.free(pdata);
+  }
+}
 
 /// Tests point this at the freshly built library instead of the platform default.
 String? debugLibraryPath;
@@ -158,6 +179,10 @@ class NativeCore {
     _viewApply = l.lookupFunction<Float Function(Pointer<Void>, Int32), _ViewApply>('imonder_view_apply');
     _viewDelete = l.lookupFunction<Int32 Function(Pointer<Void>, Int32), _Op>('imonder_view_delete');
     _viewRename = l.lookupFunction<Int32 Function(Pointer<Void>, Int32, Pointer<Uint8>, Uint32), _ViewRename>('imonder_view_rename');
+    _addCharacter = l.lookupFunction<Int32 Function(Pointer<Void>, Pointer<Uint8>, Uint32), _AddCharacter>('imonder_add_character');
+    _poseReset = l.lookupFunction<Int32 Function(Pointer<Void>, Int32), _Op>('imonder_pose_reset');
+    _poseJson = l.lookupFunction<Pointer<Uint8> Function(Pointer<Void>, Pointer<Uint32>), _Bytes>('imonder_pose_json');
+    _setMannequin = l.lookupFunction<Void Function(Pointer<Void>, Int32), _Flag>('imonder_set_mannequin');
     _render = l.lookupFunction<
         Int32 Function(Pointer<Void>, Uint32, Uint32, Float, Pointer<Uint8>),
         _Render>('imonder_render');
@@ -222,6 +247,10 @@ class NativeCore {
   late final _Op _viewDelete;
   late final _ViewRename _viewRename;
   late final _Render _render;
+  late final _AddCharacter _addCharacter;
+  late final _Op _poseReset;
+  late final _Bytes _poseJson;
+  late final _Flag _setMannequin;
 
   Pointer<Uint8>? _buf;
   int _bufLen = 0;
@@ -387,6 +416,31 @@ class NativeCore {
     final bytes = Uint8List.fromList(utf8.encode(name));
     return _withBytes(bytes, (p) => _viewRename(_handle, index, p, bytes.length) == 1);
   }
+
+  // --------------------------------------------------------------- characters --
+
+  /// Adds a registered character standing where the camera looks; false if [id] is unknown.
+  bool addCharacter(String id) {
+    final bytes = Uint8List.fromList(utf8.encode(id));
+    return _withBytes(bytes, (p) => _addCharacter(_handle, p, bytes.length) == 1);
+  }
+
+  /// Pose mode: back to the rest pose, for the selected bone or (with [all]) every bone.
+  bool poseReset({bool all = false}) => _poseReset(_handle, all ? 1 : 0) == 1;
+
+  /// Pose mode: the selected bone's name (Japanese), or null.
+  String? poseBone() {
+    final len = malloc<Uint32>();
+    try {
+      final j = jsonDecode(utf8.decode(_takeBytes(_poseJson(_handle, len), len))) as Map<String, dynamic>;
+      return j['bone'] as String?;
+    } finally {
+      malloc.free(len);
+    }
+  }
+
+  /// Characters as plain grey figures (true) or textured.
+  void setMannequin(bool on) => _setMannequin(_handle, on ? 1 : 0);
 
   // ---------------------------------------------------------------- modifiers --
 

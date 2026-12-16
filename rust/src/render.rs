@@ -13,6 +13,9 @@ pub struct Frame<'a> {
     pub h: usize,
     pub rgba: &'a mut [u8],
     depth: Vec<f32>,
+    /// Pixels covered by selected characters (outlined afterwards), while `masking`.
+    mask: Vec<bool>,
+    masking: bool,
 }
 
 /// What to draw besides the models, and how to frame the image.
@@ -27,11 +30,13 @@ pub struct RenderOpts {
     pub crop: Option<(f32, [f32; 4])>,
     /// Darken the backdrop slightly toward the edges (editing only; images get a flat backdrop).
     pub vignette: bool,
+    /// Characters as plain grey figures instead of textured.
+    pub mannequin: bool,
 }
 
 impl Default for RenderOpts {
     fn default() -> Self {
-        RenderOpts { grid: true, edges: true, transparent: false, crop: None, vignette: true }
+        RenderOpts { grid: true, edges: true, transparent: false, crop: None, vignette: true, mannequin: false }
     }
 }
 
@@ -40,7 +45,7 @@ struct Clip([f32; 4]);
 
 impl<'a> Frame<'a> {
     fn new(w: usize, h: usize, rgba: &'a mut [u8], transparent: bool, vignette: bool) -> Self {
-        let mut f = Frame { w, h, rgba, depth: vec![f32::INFINITY; w * h] };
+        let mut f = Frame { w, h, rgba, depth: vec![f32::INFINITY; w * h], mask: Vec::new(), masking: false };
         if transparent {
             f.rgba[..w * h * 4].fill(0);
         } else if vignette {
@@ -140,6 +145,58 @@ impl<'a> Frame<'a> {
         }
     }
 
+    /// Triangle with per-vertex attributes interpolated perspective-correctly; `shade` turns
+    /// them into a colour. Depth is tested before shading.
+    fn triangle_attr<const N: usize>(&mut self, a: Clip, b: Clip, c: Clip, at: &[[f32; N]; 3], shade: &impl Fn(&[f32; N]) -> [f32; 3]) {
+        const EPS: f32 = 0.05;
+        if a.0[3] < EPS || b.0[3] < EPS || c.0[3] < EPS {
+            return;
+        }
+        let (ax, ay, az) = self.to_screen(a);
+        let (bx, by, bz) = self.to_screen(b);
+        let (cx, cy, cz) = self.to_screen(c);
+        let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+        if area.abs() < 1e-6 {
+            return;
+        }
+        let minx = ax.min(bx).min(cx).floor().max(0.0) as i32;
+        let maxx = ax.max(bx).max(cx).ceil().min(self.w as f32 - 1.0) as i32;
+        let miny = ay.min(by).min(cy).floor().max(0.0) as i32;
+        let maxy = ay.max(by).max(cy).ceil().min(self.h as f32 - 1.0) as i32;
+        if minx > maxx || miny > maxy {
+            return;
+        }
+        let inv = 1.0 / area;
+        let iw = [1.0 / a.0[3], 1.0 / b.0[3], 1.0 / c.0[3]];
+        for y in miny..=maxy {
+            for x in minx..=maxx {
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let w0 = ((bx - px) * (cy - py) - (by - py) * (cx - px)) * inv;
+                let w1 = ((cx - px) * (ay - py) - (cy - py) * (ax - px)) * inv;
+                let w2 = 1.0 - w0 - w1;
+                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                    continue;
+                }
+                let z = w0 * az + w1 * bz + w2 * cz;
+                let idx = y as usize * self.w + x as usize;
+                if z > self.depth[idx] {
+                    continue;
+                }
+                let (p0, p1, p2) = (w0 * iw[0], w1 * iw[1], w2 * iw[2]);
+                let s = 1.0 / (p0 + p1 + p2);
+                let mut v = [0.0f32; N];
+                for k in 0..N {
+                    v[k] = (at[0][k] * p0 + at[1][k] * p1 + at[2][k] * p2) * s;
+                }
+                let col = shade(&v);
+                self.blend(x, y, z, col, 1.0, true);
+                if self.masking {
+                    self.mask[idx] = true;
+                }
+            }
+        }
+    }
+
     fn line(&mut self, a: Clip, b: Clip, col: [f32; 3], alpha: f32, width: f32, bias: f32) {
         // Clip against the near plane in clip space (w > eps).
         const EPS: f32 = 0.05;
@@ -177,6 +234,46 @@ impl<'a> Frame<'a> {
                         self.blend(x as i32 + ox, y as i32 + oy, z, col, alpha * fall, false);
                     }
                 }
+            }
+        }
+    }
+
+    /// A soft line of `width` pixels around the outside of the masked area.
+    fn outline_mask(&mut self, col: [f32; 3], width: f32) {
+        if self.mask.is_empty() {
+            return;
+        }
+        let (w, h) = (self.w as i32, self.h as i32);
+        let r = width.max(1.0);
+        let ri = r.ceil() as i32 + 1;
+        let mut cover = vec![0.0f32; self.w * self.h];
+        let inside = |m: &[bool], x: i32, y: i32| x >= 0 && y >= 0 && x < w && y < h && m[(y * w + x) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                if !self.mask[(y * w + x) as usize] {
+                    continue;
+                }
+                let border = !inside(&self.mask, x - 1, y) || !inside(&self.mask, x + 1, y) || !inside(&self.mask, x, y - 1) || !inside(&self.mask, x, y + 1);
+                if !border {
+                    continue;
+                }
+                for oy in -ri..=ri {
+                    for ox in -ri..=ri {
+                        let (px, py) = (x + ox, y + oy);
+                        if px < 0 || py < 0 || px >= w || py >= h || self.mask[(py * w + px) as usize] {
+                            continue;
+                        }
+                        let d = ((ox * ox + oy * oy) as f32).sqrt();
+                        let c = (r + 0.5 - d).clamp(0.0, 1.0);
+                        let i = (py * w + px) as usize;
+                        cover[i] = cover[i].max(c);
+                    }
+                }
+            }
+        }
+        for (i, &c) in cover.iter().enumerate() {
+            if c > 0.0 {
+                self.blend(i as i32 % w, i as i32 / w, f32::MIN, col, c, false);
             }
         }
     }
@@ -259,6 +356,8 @@ pub struct Scene<'a> {
     pub handles: Option<(V3, f32, HandleStyle, crate::edit::Axes)>,
     /// Outline the selected objects (object mode).
     pub highlight: bool,
+    /// Pose mode: the character object whose skeleton to show, and its selected bone.
+    pub pose: Option<(usize, Option<usize>)>,
 }
 
 /// How much thinner outlines get as the camera pulls back: unchanged up to the default
@@ -309,6 +408,17 @@ pub fn render_scene(scene: &Scene, cam: &Camera, w: usize, h: usize, scale: f32,
     let light = eye.sub(cam.target).norm();
     for (oi, obj) in scene.objects.iter().enumerate() {
     if !obj.visible {
+        continue;
+    }
+    if let Some(rig) = &obj.rig {
+        // Selected characters get one outline around the whole figure (drawn afterwards).
+        f.masking = scene.highlight && obj.selected;
+        if f.masking && f.mask.is_empty() {
+            f.mask = vec![false; w * h];
+        }
+        let outline = opts.edges.then_some(([42.0, 42.0, 46.0], 1.4 * scale * thin));
+        draw_rig(&mut f, rig, &vp, eye, light, opts.mannequin, outline, line_bias);
+        f.masking = false;
         continue;
     }
     let evaluated = obj.evaluated();
@@ -371,7 +481,12 @@ pub fn render_scene(scene: &Scene, cam: &Camera, w: usize, h: usize, scale: f32,
     }
     }
 
-    if let (Some(e), Some(obj)) = (&scene.edit, scene.objects.get(scene.active)) {
+    f.outline_mask(ACCENT, 2.2 * scale * thin.max(0.6));
+    if let Some((oi, bone)) = scene.pose {
+        if let Some(rig) = scene.objects.get(oi).and_then(|o| o.rig.as_ref()) {
+            draw_skeleton(&mut f, rig, bone, &vp, scale);
+        }
+    } else if let (Some(e), Some(obj)) = (&scene.edit, scene.objects.get(scene.active)) {
         draw_edit_overlay(&mut f, &obj.mesh, e, &vp, eye, scale, line_bias * 2.0);
     }
     if let Some((centre, len, style, axes)) = scene.handles {
@@ -430,6 +545,84 @@ pub fn render_scene(scene: &Scene, cam: &Camera, w: usize, h: usize, scale: f32,
                 }
             }
         }
+    }
+}
+
+fn draw_rig(f: &mut Frame, rig: &crate::character::Rig, vp: &M4, eye: V3, light: V3, mannequin: bool, outline: Option<([f32; 3], f32)>, bias: f32) {
+    let a = &rig.asset;
+    let sk = rig.skinned();
+    let clips: Vec<Clip> = sk.pos.iter().map(|&p| clip(vp, p)).collect();
+    let tex = if mannequin { None } else { a.texture.as_ref() };
+    let shade = |v: &[f32; 5]| {
+        let n = v3(v[2], v[3], v[4]).norm();
+        let head = n.dot(light).max(0.0);
+        let sky = n.z * 0.5 + 0.5;
+        let k = 0.30 + 0.45 * head + 0.25 * sky;
+        match tex {
+            Some(t) => {
+                let c = t.sample(v[0], v[1]);
+                let l = 0.45 + 0.7 * k;
+                [(c[0] * l).min(255.0), (c[1] * l).min(255.0), (c[2] * l).min(255.0)]
+            }
+            None => {
+                let base = [196.0, 192.0, 186.0];
+                [base[0] * k * 1.1, base[1] * k * 1.1, base[2] * k * 1.1].map(|c: f32| c.min(255.0))
+            }
+        }
+    };
+    let mut facing = vec![false; a.tris.len()];
+    for (t, tri) in a.tris.iter().enumerate() {
+        let (p0, p1, p2) = (sk.pos[tri[0] as usize], sk.pos[tri[1] as usize], sk.pos[tri[2] as usize]);
+        let fnrm = p1.sub(p0).cross(p2.sub(p0));
+        let front = fnrm.dot(eye.sub(p0)) > 0.0;
+        facing[t] = front;
+        // Two-sided: clothes are thin sheets, so their insides show (lit from the side seen).
+        let flip = if front { 1.0 } else { -1.0 };
+        let at = |i: u32| {
+            let n = sk.nrm[i as usize].scale(flip);
+            let uv = a.uvs[i as usize];
+            [uv[0], uv[1], n.x, n.y, n.z]
+        };
+        let tint = a.tint[tri[0] as usize];
+        let attrs = [at(tri[0]), at(tri[1]), at(tri[2])];
+        if tint == [1.0, 1.0, 1.0] || mannequin {
+            f.triangle_attr(clips[tri[0] as usize], clips[tri[1] as usize], clips[tri[2] as usize], &attrs, &shade);
+        } else {
+            let tinted = |v: &[f32; 5]| {
+                let c = shade(v);
+                [c[0] * tint[0], c[1] * tint[1], c[2] * tint[2]]
+            };
+            f.triangle_attr(clips[tri[0] as usize], clips[tri[1] as usize], clips[tri[2] as usize], &attrs, &tinted);
+        }
+    }
+    // Outlines: the silhouette (where the surface turns away) and the borders of open sheets.
+    if let Some((col, width)) = outline {
+        for &(va, vb, t0, t1) in &a.edges {
+            let show = if t1 == u32::MAX { facing[t0 as usize] } else { facing[t0 as usize] != facing[t1 as usize] };
+            if show {
+                f.line(clips[va as usize], clips[vb as usize], col, 0.95, width, bias);
+            }
+        }
+    }
+}
+
+/// The bones as sticks on top of the figure, the selected one highlighted.
+fn draw_skeleton(f: &mut Frame, rig: &crate::character::Rig, selected: Option<usize>, vp: &M4, scale: f32) {
+    let a = &rig.asset;
+    let g = &rig.skinned().globals;
+    const ON_TOP: f32 = 1.0e6;
+    for (b, bone) in a.bones.iter().enumerate() {
+        if !bone.posable || Some(b) == selected {
+            continue;
+        }
+        let (head, tail) = a.bone_ends(g, b);
+        f.line(clip(vp, head), clip(vp, tail), [235.0, 235.0, 240.0], 0.55, 1.6 * scale, ON_TOP);
+        f.dot(clip(vp, head), 2.6 * scale, [235.0, 235.0, 240.0], 0.8, ON_TOP);
+    }
+    if let Some(b) = selected.filter(|&b| b < a.bones.len()) {
+        let (head, tail) = a.bone_ends(g, b);
+        f.line(clip(vp, head), clip(vp, tail), ACCENT, 1.0, 3.4 * scale, ON_TOP);
+        f.dot(clip(vp, head), 4.5 * scale, ACCENT, 1.0, ON_TOP);
     }
 }
 

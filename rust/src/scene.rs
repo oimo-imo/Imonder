@@ -23,6 +23,8 @@ pub struct Object {
     /// The object's own axes (turned by object-mode rotation): used for local-axis transforms
     /// and by the modifiers.
     pub basis: crate::edit::Axes,
+    /// A posable character. Its shape comes from the pose (`mesh` stays empty).
+    pub rig: Option<crate::character::Rig>,
 }
 
 /// A camera position saved in the work (to come back to, or to shoot again from).
@@ -52,11 +54,33 @@ impl Object {
     /// A new object whose origin is the centre of its mesh.
     pub fn new(name: String, mesh: Mesh) -> Object {
         let origin = mesh.bounds().map_or(v3(0.0, 0.0, 0.0), |(lo, hi)| lo.add(hi).scale(0.5));
-        Object { name, mesh, visible: true, selected: false, group: 0, origin, modifiers: Vec::new(), basis: crate::edit::WORLD }
+        Object { name, mesh, visible: true, selected: false, group: 0, origin, modifiers: Vec::new(), basis: crate::edit::WORLD, rig: None }
+    }
+
+    /// A character object: its origin and axes follow the rig's placement.
+    pub fn character(name: String, rig: crate::character::Rig) -> Object {
+        let mut o = Object::new(name, Mesh { verts: Vec::new(), faces: Vec::new() });
+        o.set_rig(rig);
+        o
+    }
+
+    pub fn set_rig(&mut self, rig: crate::character::Rig) {
+        let w = *rig.world();
+        self.origin = w.translation();
+        for k in 0..3 {
+            let d = w.vector(crate::edit::axis_vec(k));
+            if d.len() > 1e-9 {
+                self.basis[k] = d.norm();
+            }
+        }
+        self.rig = Some(rig);
     }
 
     /// The mesh with the modifier stack applied (borrowed when there is nothing to apply).
     pub fn evaluated(&self) -> Cow<'_, Mesh> {
+        if let Some(r) = &self.rig {
+            return Cow::Borrowed(&r.skinned().mesh);
+        }
         crate::modifier::evaluate(&self.mesh, self.origin, &self.basis, &self.modifiers)
     }
 }
@@ -225,6 +249,7 @@ impl Scene {
             self.objects[k].origin = src.origin;
             self.objects[k].modifiers = src.modifiers.clone();
             self.objects[k].basis = src.basis;
+            self.objects[k].rig = src.rig.clone();
             if src.group != 0 {
                 self.objects[k].group = *remap.entry(src.group).or_insert_with(|| {
                     next_group += 1;
@@ -285,8 +310,9 @@ impl Scene {
 
     const MAGIC: &'static [u8; 4] = b"IMND";
     /// 2 added the selected flag and group id per object, 3 the origin and modifier stack,
-    /// 4 each object's axes and the saved views. Older files still open.
-    const VERSION: u32 = 4;
+    /// 4 each object's axes and the saved views, 5 characters (asset id, placement, pose).
+    /// Older files still open.
+    const VERSION: u32 = 5;
 
     /// Serialises the scene and the camera into the `.imnd` binary format.
     pub fn to_bytes(&self, cam: &Camera) -> Vec<u8> {
@@ -329,6 +355,25 @@ impl Scene {
             for a in &o.basis {
                 for f in [a.x, a.y, a.z] {
                     put_f32(&mut w, f);
+                }
+            }
+            match &o.rig {
+                None => w.push(0),
+                Some(r) => {
+                    w.push(1);
+                    put_u32(&mut w, r.asset_id.len() as u32);
+                    w.extend_from_slice(r.asset_id.as_bytes());
+                    for row in &r.world().0[..3] {
+                        for &f in row {
+                            put_f32(&mut w, f);
+                        }
+                    }
+                    put_u32(&mut w, r.pose().len() as u32);
+                    for q in r.pose() {
+                        for f in [q.x, q.y, q.z, q.w] {
+                            put_f32(&mut w, f);
+                        }
+                    }
                 }
             }
             put_u32(&mut w, o.mesh.verts.len() as u32);
@@ -416,6 +461,28 @@ impl Scene {
                     *a = v3(r.f32()?, r.f32()?, r.f32()?);
                 }
             }
+            let mut rig = None;
+            if version >= 5 && r.take(1)?[0] == 1 {
+                let len = r.u32()? as usize;
+                let id = String::from_utf8(r.take(len)?.to_vec()).ok()?;
+                let mut m = crate::math::M4::IDENTITY;
+                for row in &mut m.0[..3] {
+                    for f in row.iter_mut() {
+                        *f = r.f32()?;
+                    }
+                }
+                let n = r.u32()? as usize;
+                if n > 4096 {
+                    return None;
+                }
+                let mut pose = Vec::with_capacity(n);
+                for _ in 0..n {
+                    pose.push(crate::math::Quat { x: r.f32()?, y: r.f32()?, z: r.f32()?, w: r.f32()? }.norm());
+                }
+                // A character this build does not have cannot be shown: refuse the file.
+                let asset = crate::character::lookup(&id)?;
+                rig = Some(crate::character::Rig::with_pose(&id, asset, m, pose));
+            }
             let nv = r.u32()? as usize;
             let mut verts = Vec::new();
             for _ in 0..nv {
@@ -440,6 +507,9 @@ impl Scene {
             }
             let mut o = Object::new(name, Mesh { verts, faces });
             o.basis = basis;
+            if let Some(rig) = rig {
+                o.rig = Some(rig);
+            }
             (o.visible, o.selected, o.group, o.modifiers) = (visible, selected, group, modifiers);
             if let Some(origin) = origin {
                 o.origin = origin;
