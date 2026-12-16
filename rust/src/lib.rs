@@ -1,4 +1,5 @@
 pub mod camera;
+pub mod character;
 pub mod edit;
 pub mod export;
 pub mod math;
@@ -117,6 +118,10 @@ pub struct Core {
     modifier_undo_key: Option<(usize, usize, i32)>,
     /// The editing camera, put back when capture mode ends.
     camera_before_capture: Option<Camera>,
+    /// Characters drawn as plain grey figures.
+    pub mannequin: bool,
+    /// Pose mode: the bone being posed.
+    pose_bone: Option<usize>,
 }
 
 impl Core {
@@ -138,7 +143,56 @@ impl Core {
             local_axes: false,
             modifier_undo_key: None,
             camera_before_capture: None,
+            mannequin: false,
+            pose_bone: None,
         }
+    }
+
+    /// Pose mode: "edit mode" on a character.
+    pub fn pose_mode(&self) -> bool {
+        self.edit_mode && self.active_rig().is_some()
+    }
+
+    fn active_rig(&self) -> Option<&character::Rig> {
+        self.scene.objects.get(self.scene.active).and_then(|o| o.rig.as_ref())
+    }
+
+    fn pose_handle(&self) -> Option<(V3, f32, render::HandleStyle, edit::Axes)> {
+        let rig = self.active_rig()?;
+        let b = self.pose_bone.filter(|&b| b < rig.asset.bones.len())?;
+        let style = match self.tool {
+            Tool::Rotate => render::HandleStyle::Rotate,
+            Tool::Move if rig.ik_chain(b).is_some() => render::HandleStyle::Move,
+            _ => return None,
+        };
+        let axes = if self.local_axes { rig.bone_axes(b) } else { edit::WORLD };
+        Some((rig.bone_head(b), self.camera.distance * 0.12, style, axes))
+    }
+
+    /// Poses the active character from the drag so far, starting from the pose the drag began with.
+    fn apply_pose(&mut self, drag: Drag) {
+        let active = self.scene.active;
+        let Some(base) = self.undo.last().and_then(|s| s.scene.objects.get(active)).and_then(|o| o.rig.clone()) else { return };
+        let Some(b) = self.pose_bone.filter(|&b| b < base.asset.bones.len()) else { return };
+        let axes = if self.local_axes { base.bone_axes(b) } else { edit::WORLD };
+        let mut pose = base.pose().to_vec();
+        let world = *base.world();
+        match drag {
+            Drag::Rotate { axis, free, .. } => {
+                let a = if self.snap { snap::snap_angle(free) } else { free };
+                character::rotate_bone(&base.asset, &mut pose, &world, b, math::Quat::from_axis_angle(axes[axis], a));
+            }
+            Drag::Move { axis, free } => {
+                let Some((upper, lower)) = base.ik_chain(b) else { return };
+                let target = base.bone_head(b).add(axes[axis].scale(free));
+                character::reach(&base.asset, &mut pose, &world, upper, lower, b, target);
+            }
+            Drag::Scale { .. } => return,
+        }
+        if let Some(r) = self.scene.objects[active].rig.as_mut() {
+            r.set_pose(pose);
+        }
+        self.rev += 1;
     }
 
     pub fn mesh(&self) -> &Mesh {
@@ -197,7 +251,7 @@ impl Core {
                 .selected_indices()
                 .into_iter()
                 .map(|i| (i, (0..self.scene.objects[i].mesh.verts.len() as u32).collect()))
-                .filter(|(_, v): &(usize, std::collections::BTreeSet<u32>)| !v.is_empty())
+                .filter(|(i, v): &(usize, std::collections::BTreeSet<u32>)| !v.is_empty() || self.scene.objects[*i].rig.is_some())
                 .collect()
         }
     }
@@ -225,6 +279,9 @@ impl Core {
     }
 
     fn handle_geometry(&self) -> Option<(V3, f32, render::HandleStyle, edit::Axes)> {
+        if self.pose_mode() {
+            return self.pose_handle();
+        }
         let style = self.handle_style()?;
         let targets = self.transform_targets();
         if targets.is_empty() {
@@ -237,23 +294,25 @@ impl Core {
     pub fn render(&self, w: usize, h: usize, scale: f32, out: &mut [u8]) {
         self.aspect.set(w as f32 / h.max(1) as f32);
         if let Some(c) = self.capture {
-            let opts = render::RenderOpts { grid: c.grid, edges: c.edges, vignette: false, ..Default::default() };
+            let opts = render::RenderOpts { grid: c.grid, edges: c.edges, vignette: false, mannequin: self.mannequin, ..Default::default() };
             render::render_scene(&self.clean_scene(), &self.camera, w, h, scale, out, &opts);
             return;
         }
+        let pose = self.pose_mode();
         let scene = render::Scene {
             objects: &self.scene.objects,
             active: self.scene.active,
-            edit: self.edit_mode.then(|| render::EditOverlay { sel: &self.sel }),
+            edit: (self.edit_mode && !pose).then(|| render::EditOverlay { sel: &self.sel }),
             handles: self.handle_geometry(),
             highlight: !self.edit_mode,
+            pose: pose.then_some((self.scene.active, self.pose_bone)),
         };
-        render::render_scene(&scene, &self.camera, w, h, scale, out, &render::RenderOpts::default());
+        render::render_scene(&scene, &self.camera, w, h, scale, out, &render::RenderOpts { mannequin: self.mannequin, ..Default::default() });
     }
 
     /// The models only: no selection, handles or highlight.
     fn clean_scene(&self) -> render::Scene<'_> {
-        render::Scene { objects: &self.scene.objects, active: usize::MAX, edit: None, handles: None, highlight: false }
+        render::Scene { objects: &self.scene.objects, active: usize::MAX, edit: None, handles: None, highlight: false, pose: None }
     }
 
     // ------------------------------------------------------------------ capture --
@@ -353,7 +412,7 @@ impl Core {
     /// Renders the part of the view inside `rect` (as framed on screen) at `w` x `h`.
     pub fn render_export(&self, w: usize, h: usize, scale: f32, view_aspect: f32, rect: [f32; 4], transparent: bool, out: &mut [u8]) {
         let c = self.capture.unwrap_or(CaptureOpts { grid: true, edges: true });
-        let opts = render::RenderOpts { grid: c.grid, edges: c.edges, transparent, crop: Some((view_aspect, rect)), vignette: false };
+        let opts = render::RenderOpts { grid: c.grid, edges: c.edges, transparent, crop: Some((view_aspect, rect)), vignette: false, mannequin: self.mannequin };
         render::render_scene(&self.clean_scene(), &self.camera, w, h, scale, out, &opts);
     }
 
@@ -373,11 +432,12 @@ impl Core {
             let radius = hi.sub(lo).len() * 0.5;
             cam.distance = (radius / (cam.fovy * 0.5).tan() * 1.15).max(1.0);
         }
-        render::render_scene(&self.clean_scene(), &cam, w, h, 1.0, out, &render::RenderOpts::default());
+        render::render_scene(&self.clean_scene(), &cam, w, h, 1.0, out, &render::RenderOpts { mannequin: self.mannequin, ..Default::default() });
     }
 
     pub fn set_edit_mode(&mut self, on: bool) {
         self.edit_mode = on && self.scene.has_active();
+        self.pose_bone = None;
         self.drag = None;
         self.last_op = None;
     }
@@ -395,6 +455,9 @@ impl Core {
     }
 
     pub fn select_all(&mut self) {
+        if self.pose_mode() {
+            return;
+        }
         self.sel = ops::select_all(self.mesh(), self.sel.mode);
         self.last_op = None;
     }
@@ -409,6 +472,12 @@ impl Core {
         self.last_op = None;
         let view = self.view();
         let p = (nx * view.aspect, ny);
+        if self.pose_mode() {
+            let rig = self.active_rig().unwrap();
+            let hit = edit::pick_face(&rig.skinned().mesh, &view, p).and_then(|(t, _)| rig.bone_at_triangle(t));
+            self.pose_bone = hit;
+            return hit.is_some();
+        }
         if !self.edit_mode {
             let hit = self
                 .scene
@@ -512,6 +581,67 @@ impl Core {
             | ((self.scene.selected_indices().len() >= 2) as i32) << 11
             | (self.scene.objects.iter().any(|o| o.selected && o.group != 0) as i32) << 12
             | (self.local_axes as i32) << 13
+            | (self.mannequin as i32) << 14
+            | (self.active_rig().is_some() as i32) << 15
+            | ((self.pose_mode() && self.pose_bone.is_some()) as i32) << 16
+            | (self.pose_bone.zip(self.active_rig()).map_or(false, |(b, r)| self.pose_mode() && r.ik_chain(b).is_some()) as i32) << 17
+    }
+
+    // ---------------------------------------------------------------- characters --
+
+    /// Places a registered character standing at the point the camera looks at, about two
+    /// units tall, and selects it.
+    pub fn add_character(&mut self, id: &str) -> bool {
+        let Some(asset) = character::lookup(id) else { return false };
+        let probe = character::Rig::new(id, asset.clone(), math::M4::IDENTITY);
+        let Some((lo, hi)) = probe.skinned().mesh.bounds() else { return false };
+        let s = 2.0 / (hi.z - lo.z).max(1e-3);
+        let t = self.camera.target;
+        let world = math::M4::trs(math::v3(t.x, t.y, t.z - lo.z * s), math::Quat::IDENTITY, math::v3(s, s, s));
+        self.push_undo();
+        let name = self.scene.unique_name("キャラクター");
+        self.scene.objects.push(scene::Object::character(name, character::Rig::new(id, asset, world)));
+        let i = self.scene.objects.len() - 1;
+        self.scene.select_only(i);
+        self.sel = Selection::new(self.sel.mode);
+        self.edit_mode = false;
+        self.last_op = None;
+        true
+    }
+
+    /// Pose mode: puts the selected bone (or with `all`, every bone) back to its rest pose.
+    pub fn pose_reset(&mut self, all: bool) -> bool {
+        if !self.pose_mode() {
+            return false;
+        }
+        let rig = self.active_rig().unwrap();
+        let mut pose = rig.pose().to_vec();
+        match (all, self.pose_bone) {
+            (true, _) => pose.iter_mut().for_each(|q| *q = math::Quat::IDENTITY),
+            (false, Some(b)) if b < pose.len() => pose[b] = math::Quat::IDENTITY,
+            _ => return false,
+        }
+        if pose == rig.pose() {
+            return false;
+        }
+        self.push_undo();
+        let active = self.scene.active;
+        self.scene.objects[active].rig.as_mut().unwrap().set_pose(pose);
+        true
+    }
+
+    /// `{"bone":"左前腕"}` (null when no bone is selected).
+    pub fn pose_json(&self) -> String {
+        let label = self
+            .pose_bone
+            .zip(self.active_rig())
+            .filter(|_| self.pose_mode())
+            .and_then(|(b, r)| r.asset.bones.get(b).map(|bone| character::bone_label(&bone.name)));
+        format!("{{\"bone\":{}}}", label.map_or("null".to_string(), |l| scene::json_string(&l)))
+    }
+
+    pub fn set_mannequin(&mut self, on: bool) {
+        self.mannequin = on;
     }
 
     // -------------------------------------------------------------------- objects --
@@ -639,7 +769,7 @@ impl Core {
 
     /// Runs an operation on the selection with its default value. Returns false if it does not apply.
     pub fn op_begin(&mut self, kind: ops::OpKind) -> bool {
-        if !self.edit_mode {
+        if !self.edit_mode || self.pose_mode() {
             return false;
         }
         let param = kind.range().map_or(0.0, |r| r.2);
@@ -762,6 +892,10 @@ impl Core {
     /// Sets the moving vertices to their starting positions transformed by the drag so far
     /// (snapped when snapping is on).
     fn apply_transform(&mut self, drag: Drag) {
+        if self.pose_mode() {
+            self.apply_pose(drag);
+            return;
+        }
         let Some(base) = self.undo.last().map(|s| s.scene.clone()) else { return };
         let targets = self.transform_targets();
         if targets.is_empty()
@@ -802,6 +936,16 @@ impl Core {
             for &vi in verts {
                 to.mesh.verts[vi as usize] = apply(from.mesh.verts[vi as usize]);
             }
+            if let (Some(r), false) = (&from.rig, self.edit_mode) {
+                // A character is placed by a matrix: the drag's (affine) change applied to it.
+                let o = apply(math::v3(0.0, 0.0, 0.0));
+                let c: Vec<V3> = (0..3).map(|k| apply(edit::axis_vec(k)).sub(o)).collect();
+                let a = math::M4([[c[0].x, c[1].x, c[2].x, o.x], [c[0].y, c[1].y, c[2].y, o.y], [c[0].z, c[1].z, c[2].z, o.z], [0.0, 0.0, 0.0, 1.0]]);
+                let world = a.mul(r.world());
+                if let Some(tr) = to.rig.as_mut() {
+                    tr.set_world(world);
+                }
+            }
             if !self.edit_mode {
                 to.origin = apply(from.origin); // the pivot travels with the object
                 // So do its own axes (turned by rotations; kept unit length under scaling).
@@ -838,6 +982,13 @@ impl Core {
                 moved_faces.extend(mesh.faces.iter().map(|f| f.iter().map(|&i| mesh.verts[i as usize]).collect()));
             }
         }
+        // Very dense geometry (characters) snaps by its bounding box, to stay quick.
+        if moved.len() > 4000 {
+            if let Some(b) = bounds_box(&moved) {
+                moved = b.verts.clone();
+                moved_faces = b.faces.iter().map(|f| f.iter().map(|&i| b.verts[i as usize]).collect()).collect();
+            }
+        }
         let moving: std::collections::BTreeSet<usize> = targets.iter().map(|(i, _)| *i).collect();
         let others: Vec<std::borrow::Cow<'_, Mesh>> = base
             .objects
@@ -845,6 +996,7 @@ impl Core {
             .enumerate()
             .filter(|(i, o)| !moving.contains(i) && o.visible)
             .map(|(_, o)| o.evaluated())
+            .map(|m| if m.faces.len() > 20000 { bounds_box(&m.verts).map_or(m, std::borrow::Cow::Owned) } else { m })
             .collect();
         let others: Vec<&Mesh> = others.iter().map(|m| &**m).collect();
         let d = self.camera.distance;
@@ -931,7 +1083,7 @@ impl Core {
     /// Adds a modifier (0 mirror, 1 array) to the active object. Returns its index.
     pub fn modifier_add(&mut self, kind: i32) -> Option<usize> {
         let m = modifier::Modifier::new(kind)?;
-        if !self.scene.has_active() {
+        if !self.scene.has_active() || self.active_rig().is_some() {
             return None;
         }
         self.push_undo();
@@ -1032,7 +1184,7 @@ impl Core {
         for o in incoming.objects {
             let i = self.scene.add(&o.name, o.mesh);
             let new = &mut self.scene.objects[i];
-            (new.visible, new.selected, new.origin, new.modifiers) = (o.visible, true, o.origin, o.modifiers);
+            (new.visible, new.selected, new.origin, new.modifiers, new.basis, new.rig) = (o.visible, true, o.origin, o.modifiers, o.basis, o.rig);
         }
         // The pieces of a preset move together.
         self.scene.group_selected();
@@ -1045,6 +1197,18 @@ impl Core {
     pub fn drag_end(&mut self) {
         self.drag = None;
     }
+}
+
+/// A box mesh around points.
+fn bounds_box(pts: &[V3]) -> Option<Mesh> {
+    let m = Mesh { verts: pts.to_vec(), faces: Vec::new() };
+    let (lo, hi) = m.bounds()?;
+    let mut b = Mesh::cube(0.5);
+    let size = hi.sub(lo);
+    for v in &mut b.verts {
+        *v = math::v3(lo.x + (v.x + 0.5) * size.x, lo.y + (v.y + 0.5) * size.y, lo.z + (v.z + 0.5) * size.z);
+    }
+    Some(b)
 }
 
 /// How far (in world units) a screen drag `d` moves along the unit direction `dir` at `centre`.
@@ -1681,6 +1845,60 @@ pub unsafe extern "C" fn imonder_view_delete(core: *mut Core, index: i32) -> i32
 pub unsafe extern "C" fn imonder_view_rename(core: *mut Core, index: i32, name: *const u8, len: u32) -> i32 {
     let (Some(c), Some(n)) = (core.as_mut(), utf8_arg(name, len)) else { return 0 };
     (index >= 0 && c.view_rename(index as usize, n)) as i32
+}
+
+/// Makes a character (a .glb file) available under the UTF-8 id. Returns 1 on success.
+/// Call before loading works that use it.
+///
+/// # Safety
+/// `id` / `data` must point to `id_len` / `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn imonder_register_character(id: *const u8, id_len: u32, data: *const u8, len: u32) -> i32 {
+    let Some(id) = utf8_arg(id, id_len) else { return 0 };
+    if data.is_null() {
+        return 0;
+    }
+    character::register(id, std::slice::from_raw_parts(data, len as usize)).is_ok() as i32
+}
+
+/// Adds a registered character to the work. Returns 1 if added.
+///
+/// # Safety
+/// `core` must be a live pointer from `imonder_create`; `id` must point to `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn imonder_add_character(core: *mut Core, id: *const u8, len: u32) -> i32 {
+    let (Some(c), Some(id)) = (core.as_mut(), utf8_arg(id, len)) else { return 0 };
+    c.add_character(id) as i32
+}
+
+/// Pose mode: resets the selected bone (`all` = 0) or the whole pose. Returns 1 if anything changed.
+///
+/// # Safety
+/// `core` must be a live pointer from `imonder_create`.
+#[no_mangle]
+pub unsafe extern "C" fn imonder_pose_reset(core: *mut Core, all: i32) -> i32 {
+    core.as_mut().map_or(0, |c| c.pose_reset(all != 0) as i32)
+}
+
+/// Pose mode state as JSON (free with `imonder_free_bytes`).
+///
+/// # Safety
+/// `core` must be a live pointer from `imonder_create`; `out_len` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn imonder_pose_json(core: *const Core, out_len: *mut u32) -> *mut u8 {
+    let json = core.as_ref().map_or_else(|| "{}".to_string(), |c| c.pose_json());
+    leak_bytes(json.into_bytes(), out_len)
+}
+
+/// Draws characters as plain grey figures (1) or textured (0).
+///
+/// # Safety
+/// `core` must be a live pointer from `imonder_create`.
+#[no_mangle]
+pub unsafe extern "C" fn imonder_set_mannequin(core: *mut Core, on: i32) {
+    if let Some(c) = core.as_mut() {
+        c.set_mannequin(on != 0);
+    }
 }
 
 #[cfg(test)]
@@ -2671,5 +2889,202 @@ mod tests {
             assert_eq!(imonder_render(c, 0, 64, 1.0, buf.as_mut_ptr()), 0);
             imonder_destroy(c);
         }
+    }
+
+    fn netai_core() -> Core {
+        let data = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/characters/netai.glb")).unwrap();
+        character::register("netai", &data).unwrap();
+        let mut c = Core::new();
+        c.scene.objects.clear();
+        c.scene.active = 0;
+        c.camera.yaw = -std::f32::consts::FRAC_PI_2; // look from the front
+        c.camera.pitch = 0.0;
+        c.camera.target = math::v3(0.0, 0.0, 0.0);
+        c.camera.distance = 5.0;
+        c.aspect.set(1.0);
+        assert!(c.add_character("netai"));
+        c.camera.target = math::v3(0.0, 0.0, 1.0);
+        c
+    }
+
+    fn rig_of(c: &Core) -> &character::Rig {
+        c.scene.objects[c.scene.active].rig.as_ref().unwrap()
+    }
+
+    #[test]
+    fn characters_stand_on_the_target_two_units_tall_and_render() {
+        let mut c = netai_core();
+        assert!(!c.add_character("nobody"));
+        let (lo, hi) = c.scene.objects[0].evaluated().bounds().unwrap();
+        assert!((hi.z - lo.z - 2.0).abs() < 1e-3 && lo.z.abs() < 1e-3, "{lo:?} {hi:?}");
+        assert_eq!(c.status() & (1 << 15), 1 << 15, "the active object is a character");
+        assert_eq!(c.modifier_add(0), None, "no modifiers on characters");
+        c.set_tool(Tool::None);
+        c.scene.clear_selection();
+        let (w, h) = (120, 120);
+        let mut tex = vec![0u8; w * h * 4];
+        c.render(w, h, 1.0, &mut tex);
+        c.set_mannequin(true);
+        let mut grey = vec![0u8; w * h * 4];
+        c.render(w, h, 1.0, &mut grey);
+        // Over the figure: light grey pixels as a mannequin, coloured ones when textured.
+        let count = |b: &[u8], pred: &dyn Fn([u8; 3]) -> bool| (20..60).flat_map(|y| (40..80).map(move |x| (x, y))).filter(|&(x, y)| pred(px(b, w, x, y))).count();
+        let greyish = |p: [u8; 3]| p[0] > 90 && (p[0] as i32 - p[2] as i32).abs() < 25 && (p[1] as i32 - p[2] as i32).abs() < 25;
+        let coloured = |p: [u8; 3]| (p[2] as i32 - p[0] as i32) > 50;
+        assert!(count(&grey, &greyish) > 200, "a grey figure");
+        assert_eq!(count(&grey, &coloured), 0);
+        assert!(count(&tex, &coloured) > 100, "the textured figure has colour");
+    }
+
+    #[test]
+    fn pose_mode_picks_bones_rotates_them_and_undo_restores_the_pose() {
+        let mut c = netai_core();
+        c.set_edit_mode(true);
+        assert!(c.pose_mode());
+        assert!(c.tap(0.5, 0.3, false), "tapping the head selects a bone");
+        assert!(c.pose_json().contains("頭") || c.pose_json().contains("首"), "{}", c.pose_json());
+        assert_eq!(c.status() & (1 << 16), 1 << 16);
+        let before = rig_of(&c).skinned().pos.clone();
+        c.set_tool(Tool::Rotate);
+        // Drive a rotation drag directly (the ring picking itself is covered elsewhere).
+        c.begin_transform(Drag::Rotate { axis: 1, last: (0.0, 0.0), free: 0.0 });
+        c.apply_transform(Drag::Rotate { axis: 1, last: (0.0, 0.0), free: 0.6 });
+        c.drag_end();
+        let after = rig_of(&c).skinned().pos.clone();
+        assert_ne!(before, after, "the head turned");
+        let moved = before.iter().zip(&after).filter(|(a, b)| a.sub(**b).len() > 1e-4).count();
+        assert!(moved > 0 && moved < before.len() / 2, "only part of the body moves: {moved}");
+        assert!(c.undo());
+        assert_eq!(rig_of(&c).skinned().pos, before);
+        assert!(c.redo());
+        assert!(c.pose_reset(false) && rig_of(&c).skinned().pos == before, "resetting the bone");
+        assert!(!c.pose_reset(true), "nothing left to reset");
+        assert!(!c.tap(0.02, 0.02, false), "empty space deselects");
+        assert_eq!(c.status() & (1 << 16), 0);
+    }
+
+    #[test]
+    fn dragging_a_hand_bends_the_arm_with_ik() {
+        let mut c = netai_core();
+        c.set_edit_mode(true);
+        let hand = rig_of(&c).asset.bone_index("hand.l").unwrap();
+        c.pose_bone = Some(hand);
+        c.set_tool(Tool::Move);
+        assert_eq!(c.status() & (1 << 17), 1 << 17, "hands can be pulled");
+        let start = rig_of(&c).bone_head(hand);
+        // Toward the body, so the hand can get there.
+        let dx = -start.x.signum() * 0.15;
+        c.begin_transform(Drag::Move { axis: 0, free: dx });
+        c.apply_transform(Drag::Move { axis: 0, free: dx });
+        let now = rig_of(&c).bone_head(hand);
+        assert!(now.sub(start.add(math::v3(dx, 0.0, 0.0))).len() < 0.01, "{start:?} -> {now:?}");
+        c.drag_end();
+        // The head bone has no IK: no move handle.
+        c.pose_bone = rig_of(&c).asset.bone_index("head.x");
+        assert!(c.handle_geometry().is_none());
+        c.set_tool(Tool::Rotate);
+        assert!(c.handle_geometry().is_some());
+    }
+
+    #[test]
+    fn characters_move_as_objects_and_survive_saving_copying_and_export() {
+        let mut c = netai_core();
+        c.set_edit_mode(true);
+        c.pose_bone = rig_of(&c).asset.bone_index("forearm_stretch.r");
+        c.begin_transform(Drag::Rotate { axis: 0, last: (0.0, 0.0), free: 1.0 });
+        c.apply_transform(Drag::Rotate { axis: 0, last: (0.0, 0.0), free: 1.0 });
+        c.drag_end();
+        c.set_edit_mode(false);
+        c.set_tool(Tool::Move);
+        let lo0 = c.scene.objects[0].evaluated().bounds().unwrap().0;
+        c.begin_transform(Drag::Move { axis: 0, free: 0.0 });
+        c.apply_transform(Drag::Move { axis: 0, free: 1.5 });
+        c.drag_end();
+        let lo1 = c.scene.objects[0].evaluated().bounds().unwrap().0;
+        assert!((lo1.x - lo0.x - 1.5).abs() < 1e-3, "{lo0:?} -> {lo1:?}");
+        assert!((c.scene.objects[0].origin.x - 1.5).abs() < 1e-3);
+        // Saving keeps placement and pose.
+        let bytes = c.to_bytes();
+        let mut d = Core::new();
+        assert!(d.load(&bytes));
+        assert_eq!(d.scene.objects[0].rig, c.scene.objects[0].rig);
+        assert_eq!(d.scene.objects[0].evaluated().verts, c.scene.objects[0].evaluated().verts);
+        // Copies and presets carry the character.
+        assert!(d.duplicate_object());
+        assert_eq!(d.scene.objects[1].rig, d.scene.objects[0].rig);
+        let mut e = Core::new();
+        assert!(e.insert(&c.visible_to_bytes()));
+        assert!(e.scene.objects.iter().any(|o| o.rig.is_some()));
+        // Export bakes the posed shape.
+        let obj = String::from_utf8(c.export(1, false)).unwrap();
+        assert!(obj.lines().filter(|l| l.starts_with("f ")).count() > 50_000);
+        // Snapping a character onto the floor of another object stays quick.
+        c.scene.objects.push(scene::Object::new("床".into(), Mesh::cube(3.0)));
+        c.snap = true;
+        c.scene.select_only(0);
+        let t = std::time::Instant::now();
+        c.begin_transform(Drag::Move { axis: 2, free: 0.0 });
+        c.apply_transform(Drag::Move { axis: 2, free: 2.9 });
+        assert!(t.elapsed().as_millis() < 1500, "snapping took {:?}", t.elapsed());
+        let lo = c.scene.objects[0].evaluated().bounds().unwrap().0;
+        assert!((lo.z - 3.0).abs() < 0.05, "stands on the box top: {lo:?}");
+    }
+
+    #[test]
+    fn character_render_time() {
+        let mut c = netai_core();
+        let (w, h) = (720, 1280);
+        let mut buf = vec![0u8; w * h * 4];
+        c.render(w, h, 2.0, &mut buf);
+        let t = std::time::Instant::now();
+        for _ in 0..3 {
+            c.render(w, h, 2.0, &mut buf);
+        }
+        let ms = t.elapsed().as_millis() / 3;
+        println!("render {w}x{h}: {ms} ms");
+        c.set_edit_mode(true);
+        c.pose_bone = Some(5);
+        let t = std::time::Instant::now();
+        c.begin_transform(Drag::Rotate { axis: 0, last: (0.0, 0.0), free: 0.0 });
+        for i in 0..5 {
+            c.apply_transform(Drag::Rotate { axis: 0, last: (0.0, 0.0), free: i as f32 * 0.1 });
+        }
+        println!("pose update: {} ms", t.elapsed().as_millis() / 5);
+    }
+
+    #[test]
+    #[ignore]
+    fn dump_character_images() {
+        let mut c = netai_core();
+        c.camera.yaw = -std::f32::consts::FRAC_PI_2 - 0.5;
+        c.camera.pitch = 0.2;
+        c.camera.target = math::v3(0.0, 0.0, 1.0);
+        c.camera.distance = 4.0;
+        let dir = std::env::var("DUMP_DIR").unwrap();
+        let (w, h) = (600, 800);
+        let save = |c: &Core, name: &str| {
+            let mut buf = vec![0u8; w * h * 4];
+            c.render(w, h, 2.0, &mut buf);
+            let f = std::fs::File::create(format!("{dir}/{name}.png")).unwrap();
+            let mut e = png::Encoder::new(f, w as u32, h as u32);
+            e.set_color(png::ColorType::Rgba);
+            e.write_header().unwrap().write_image_data(&buf).unwrap();
+        };
+        save(&c, "object");
+        c.set_edit_mode(true);
+        let r = rig_of(&c).asset.clone();
+        c.pose_bone = r.bone_index("forearm_stretch.l");
+        c.begin_transform(Drag::Rotate { axis: 1, last: (0.0, 0.0), free: 0.0 });
+        c.apply_transform(Drag::Rotate { axis: 1, last: (0.0, 0.0), free: -1.2 });
+        c.drag_end();
+        c.pose_bone = r.bone_index("thigh_stretch.r");
+        c.begin_transform(Drag::Rotate { axis: 0, last: (0.0, 0.0), free: 0.0 });
+        c.apply_transform(Drag::Rotate { axis: 0, last: (0.0, 0.0), free: 0.8 });
+        c.drag_end();
+        c.set_tool(Tool::Rotate);
+        save(&c, "pose");
+        c.set_mannequin(true);
+        c.set_edit_mode(false);
+        save(&c, "mannequin");
     }
 }

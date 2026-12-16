@@ -199,4 +199,28 @@ void main() {
     expect(core.status() & 8192, 8192);
     core.dispose();
   }, skip: exists ? false : 'rust library not built');
+
+  test('characters: register, add, pose tools, mannequin, saved works reopen', () {
+    final lib = DynamicLibrary.open(File(path).absolute.path);
+    expect(registerCharacter('netai', File('assets/characters/netai.glb').readAsBytesSync(), lib), isTrue);
+    expect(registerCharacter('broken', Uint8List.fromList([1, 2, 3]), lib), isFalse);
+    final core = NativeCore(lib);
+    expect(core.addCharacter('nobody'), isFalse);
+    expect(core.addCharacter('netai'), isTrue);
+    expect(core.status() & 32768, 32768, reason: 'the active object is a character');
+    expect(core.objects().last.name, 'キャラクター');
+    core.setEditMode(true);
+    expect(core.poseBone(), isNull);
+    expect(core.poseReset(), isFalse, reason: 'no bone selected');
+    expect(core.poseReset(all: true), isFalse, reason: 'already at rest');
+    core.setMannequin(true);
+    expect(core.status() & 16384, 16384);
+    expect(core.render(160, 240, 1.0), isNotNull);
+    final saved = core.save();
+    final other = NativeCore(lib);
+    expect(other.load(saved), isTrue);
+    expect(other.objects().map((o) => o.name), contains('キャラクター'));
+    core.dispose();
+    other.dispose();
+  }, skip: exists ? false : 'rust library not built');
 }

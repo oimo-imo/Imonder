@@ -149,6 +149,25 @@ class ModelViewportController {
   void viewDelete(int index) => _run((c) => c.viewDelete(index));
   void viewRename(int index, String name) => _run((c) => c.viewRename(index, name));
 
+  /// Adds a character (see `characters.dart`); false if it is not available.
+  bool addCharacter(String id) {
+    var ok = false;
+    _run((c) => ok = c.addCharacter(id));
+    return ok;
+  }
+
+  /// Pose mode: resets the selected bone, or the whole pose with [all].
+  bool poseReset({bool all = false}) {
+    var ok = false;
+    _run((c) => ok = c.poseReset(all: all));
+    return ok;
+  }
+
+  /// Pose mode: the selected bone's name, or null.
+  String? poseBone() => _state?._core.poseBone();
+
+  void setMannequin(bool on) => _run((c) => c.setMannequin(on));
+
   List<ModifierInfo> modifiers() => _state?._core.modifiers() ?? const [];
 
   int modifierAdd(int kind) {

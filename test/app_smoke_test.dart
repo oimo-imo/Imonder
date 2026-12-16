@@ -311,6 +311,47 @@ void main() {
     await settle(tester, rounds: 30);
   }, skip: skip);
 
+  testWidgets('characters: add NETAI, pose mode tools, display toggle, kept when reopened', (tester) async {
+    tester.view.physicalSize = const Size(780, 1688);
+    tester.view.devicePixelRatio = 2.0;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(const MaterialApp(home: EditorScreen()));
+    await settle(tester);
+    await tapTool(tester, '追加');
+    await tester.pumpAndSettle();
+    expect(find.text('キャラクター（ポーズ人形）'), findsOneWidget);
+    await tester.tap(find.text('NETAI'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('「NETAI」を置きました'), findsOneWidget);
+    await tester.tap(find.byTooltip('オブジェクトモード（タップでポーズモード）'));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('ポーズモード'), findsOneWidget);
+    expect(find.text('体をタップして骨を選択'), findsOneWidget);
+    expect(find.byTooltip('押し出し'), findsNothing, reason: 'mesh tools are hidden while posing');
+    await tapTool(tester, 'この骨を戻す');
+    await tester.pumpAndSettle();
+    expect(find.text('骨をタップして選んでください'), findsOneWidget);
+    await tapTool(tester, 'ポーズを全部戻す');
+    await tester.pumpAndSettle();
+    expect(find.text('もう元のポーズです'), findsOneWidget);
+    await tapTool(tester, '表示切替（テクスチャ／人形）');
+    await tester.pumpAndSettle();
+    expect(find.text('人形表示（灰色）にしました'), findsOneWidget);
+    await tester.tap(find.byTooltip('ポーズモード'));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('オブジェクトモード（タップでポーズモード）'), findsOneWidget);
+
+    // The work is saved with the character and opens again.
+    await tester.pumpWidget(const SizedBox());
+    await settle(tester, rounds: 30);
+    await tester.pumpWidget(const MaterialApp(home: EditorScreen()));
+    await settle(tester);
+    expect(find.byTooltip('オブジェクトモード（タップでポーズモード）'), findsOneWidget, reason: 'the character is still active');
+
+    await tester.pumpWidget(const SizedBox());
+    await settle(tester, rounds: 30);
+  }, skip: skip);
+
   testWidgets('shoot again from the last shot: the same picture, byte for byte', (tester) async {
     tester.view.physicalSize = const Size(780, 1688);
     tester.view.devicePixelRatio = 2.0;

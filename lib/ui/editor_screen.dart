@@ -2,6 +2,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
+import '../core/characters.dart';
 import '../storage/work_session.dart';
 import '../storage/work_store.dart';
 import '../update/updater.dart';
@@ -25,6 +26,10 @@ const _bitOrtho = 256;
 const _bitMany = 2048;
 const _bitGrouped = 4096;
 const _bitLocal = 8192;
+const _bitMannequin = 16384;
+const _bitRig = 32768;
+const _bitBone = 65536;
+const _bitIk = 131072;
 
 class EditorScreen extends StatefulWidget {
   const EditorScreen({super.key, this.saveCapture, this.saveExport});
@@ -78,6 +83,16 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
     _ToolDef(Icons.library_add_check_outlined, '追加選択', object: _ObjectAction.addSelect),
     _ToolDef(Icons.select_all, '全選択', object: _ObjectAction.selectAll),
     _ToolDef(Icons.workspaces_outline, 'グループ化', object: _ObjectAction.group),
+    _ToolDef(Icons.face_retouching_natural, '表示切替（テクスチャ／人形）', object: _ObjectAction.mannequin),
+  ];
+
+  /// Pose mode (edit mode on a character).
+  static const _poseTools = <_ToolDef>[
+    _ToolDef(Icons.rotate_right, '回転', tool: 1),
+    _ToolDef(Icons.pan_tool_alt_outlined, '手足を引っぱる', tool: 0),
+    _ToolDef(Icons.settings_backup_restore, 'この骨を戻す', object: _ObjectAction.poseResetBone),
+    _ToolDef(Icons.accessibility_new, 'ポーズを全部戻す', object: _ObjectAction.poseResetAll),
+    _ToolDef(Icons.face_retouching_natural, '表示切替（テクスチャ／人形）', object: _ObjectAction.mannequin),
   ];
 
   static const _primitives = <(IconData, String)>[
@@ -99,6 +114,8 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
   }
 
   Future<void> _startSession() async {
+    // Works can contain characters: make them available before opening any.
+    await loadCharacters();
     final store = await WorkStore.open();
     final presets = await WorkStore.open(folder: 'presets');
     final session = WorkSession(store, _viewport);
@@ -217,6 +234,35 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
                   ),
               ],
             ),
+            const SizedBox(height: 18),
+            const Text('キャラクター（ポーズ人形）', style: TextStyle(fontSize: 13, color: _muted)),
+            const SizedBox(height: 8),
+            Wrap(spacing: 10, runSpacing: 10, children: [
+              for (final c in characters)
+                Material(
+                  color: const Color(0xFF303034),
+                  borderRadius: BorderRadius.circular(16),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(16),
+                    onTap: () {
+                      Navigator.pop(ctx);
+                      if (_viewport.addCharacter(c.id)) {
+                        _toast('「${c.name}」を置きました（ポーズモードで骨を動かせます）');
+                      } else {
+                        _toast('キャラクターを読み込めませんでした');
+                      }
+                    },
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+                      child: Row(mainAxisSize: MainAxisSize.min, children: [
+                        const Icon(Icons.accessibility_new, color: Color(0xFFD4D4D9)),
+                        const SizedBox(width: 8),
+                        Text(c.name, style: const TextStyle(fontSize: 13)),
+                      ]),
+                    ),
+                  ),
+                ),
+            ]),
             if (presets != null) ...[
               const SizedBox(height: 18),
               const Text('プリセット', style: TextStyle(fontSize: 13, color: _muted)),
@@ -398,6 +444,14 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
             shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(26))),
             builder: (_) => ModifierSheet(viewport: _viewport),
           );
+        case _ObjectAction.poseResetBone:
+          if (!_viewport.poseReset()) _toast(status & _bitBone == 0 ? '骨をタップして選んでください' : 'この骨はもう元の向きです');
+        case _ObjectAction.poseResetAll:
+          if (!_viewport.poseReset(all: true)) _toast('もう元のポーズです');
+        case _ObjectAction.mannequin:
+          final on = status & _bitMannequin == 0;
+          _viewport.setMannequin(on);
+          _toast(on ? '人形表示（灰色）にしました' : 'テクスチャ表示にしました');
         case _ObjectAction.group:
           if (status & _bitGrouped != 0) {
             _viewport.groupObjects(false);
@@ -432,6 +486,10 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
       setState(() => _tool = 0); // the loop cut tool only exists in edit mode
       _viewport.setTool(0);
     }
+    if (entering && status & _bitRig != 0 && _tool != 0 && _tool != 1) {
+      setState(() => _tool = 1); // posing: rotate (or pull hands and feet)
+      _viewport.setTool(1);
+    }
     _viewport.setEditMode(entering);
   }
 
@@ -458,6 +516,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
                 );
               }
               final editMode = status & _bitEditMode != 0;
+              final posing = editMode && status & _bitRig != 0;
               final ortho = status & _bitOrtho != 0;
               return Stack(children: [
                 Positioned(top: 0, left: 0, right: 0, child: _topBar(accent, status)),
@@ -537,7 +596,9 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
                     ),
                   ),
                 ),
-                if (editMode && _tool == 3)
+                if (posing)
+                  Positioned(top: top + 62, left: 16, child: Text(_poseHint(status), style: const TextStyle(color: _muted, fontSize: 13))),
+                if (editMode && !posing && _tool == 3)
                   Positioned(top: top + 62, left: 16, child: const Text('辺をタップして分割', style: TextStyle(color: _muted, fontSize: 13))),
                 if (!editMode && status & _bitHasActive == 0)
                   Positioned(top: top + 62, left: 16, child: const Text('タップでオブジェクトを選択', style: TextStyle(color: _muted, fontSize: 13))),
@@ -557,6 +618,13 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
         ),
       ]),
     );
+  }
+
+  String _poseHint(int status) {
+    final bone = _viewport.poseBone();
+    if (bone == null) return '体をタップして骨を選択';
+    if (_tool == 0 && status & _bitIk == 0) return '$bone（引っぱれるのは手と足です）';
+    return bone;
   }
 
   Widget _iconBtn(IconData icon, String label, VoidCallback? onTap, {Color? color, bool dot = false}) {
@@ -586,6 +654,8 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
 
   Widget _topBar(Color accent, int status) {
     final editMode = status & _bitEditMode != 0;
+    final rig = status & _bitRig != 0;
+    final meshEdit = editMode && !rig;
     final selectMode = (status >> 4) & 3;
     const selIcons = [Icons.scatter_plot, Icons.show_chart, Icons.crop_square];
     const selLabels = ['頂点', '辺', '面'];
@@ -619,11 +689,14 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
         ),
         const Spacer(),
         _iconBtn(Icons.layers_outlined, 'シーン', _showOutliner, color: _muted),
-        _iconBtn(Icons.hub_outlined, editMode ? '編集モード' : 'オブジェクトモード', () => _toggleMode(status), color: editMode ? accent : _muted),
+        _iconBtn(rig ? Icons.accessibility_new : Icons.hub_outlined,
+            editMode ? (rig ? 'ポーズモード' : '編集モード') : (rig ? 'オブジェクトモード（タップでポーズモード）' : 'オブジェクトモード'),
+            () => _toggleMode(status),
+            color: editMode ? accent : _muted),
         Container(width: 1, height: 20, color: const Color(0xFF333338), margin: const EdgeInsets.symmetric(horizontal: 4)),
         for (var i = 0; i < 3; i++)
-          _iconBtn(selIcons[i], selLabels[i], editMode ? () => _viewport.setSelectMode(i) : null,
-              color: !editMode ? const Color(0xFF4A4A50) : (selectMode == i ? const Color(0xFFE6E6E9) : _muted)),
+          _iconBtn(selIcons[i], selLabels[i], meshEdit ? () => _viewport.setSelectMode(i) : null,
+              color: !meshEdit ? const Color(0xFF4A4A50) : (selectMode == i ? const Color(0xFFE6E6E9) : _muted)),
       ]),
     );
   }
@@ -668,7 +741,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
 
   Widget _toolBar(Color accent, int status) {
     final editMode = status & _bitEditMode != 0;
-    final tools = editMode ? _editTools : _objectTools;
+    final tools = editMode ? (status & _bitRig != 0 ? _poseTools : _editTools) : _objectTools;
     return Row(children: [
       Expanded(
         child: Container(
@@ -679,7 +752,9 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
             child: Row(children: [
               for (final t in tools)
                 Builder(builder: (context) {
-                  final on = (t.tool >= 0 && t.tool == _tool) || (t.object == _ObjectAction.addSelect && _viewport.addSelect);
+                  final on = (t.tool >= 0 && t.tool == _tool) ||
+                      (t.object == _ObjectAction.addSelect && _viewport.addSelect) ||
+                      (t.object == _ObjectAction.mannequin && status & _bitMannequin != 0);
                   final ungroup = t.object == _ObjectAction.group && status & _bitGrouped != 0;
                   return SizedBox(
                     width: 44,
@@ -716,7 +791,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
   }
 }
 
-enum _ObjectAction { add, duplicate, delete, addSelect, selectAll, group, modifiers }
+enum _ObjectAction { add, duplicate, delete, addSelect, selectAll, group, modifiers, poseResetBone, poseResetAll, mannequin }
 
 class _ToolDef {
   const _ToolDef(this.icon, this.label, {this.tool = -1, this.op = -1, this.all = false, this.need = '', this.object});
